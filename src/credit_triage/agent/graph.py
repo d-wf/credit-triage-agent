@@ -1,0 +1,102 @@
+from typing import Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from credit_triage.models import (
+    REQUIRED_DOCS,
+    DossierInput,
+    TriageDecision,
+    TriageResult,
+)
+
+
+class TriageState(TypedDict):
+    dossier: DossierInput
+    missing_docs: list[str]
+    covenant_breaches: list[str]
+    policy_notes: list[str]
+    trace_steps: list[str]
+    decision: TriageDecision
+
+
+def _check_completeness(state: TriageState) -> dict[str, Any]:
+    submitted = {doc.strip().lower() for doc in state["dossier"].submitted_docs}
+    missing = [doc for doc in REQUIRED_DOCS if doc not in submitted]
+    return {
+        "missing_docs": missing,
+        "trace_steps": [*state["trace_steps"], "check_completeness"],
+    }
+
+
+def _check_covenants(state: TriageState) -> dict[str, Any]:
+    dossier = state["dossier"]
+    breaches: list[str] = []
+    notes: list[str] = [*state["policy_notes"]]
+
+    if dossier.leverage_ratio > 3.5:
+        breaches.append(f"leverage_ratio={dossier.leverage_ratio:.2f} > 3.50")
+    if dossier.dscr < 1.2:
+        breaches.append(f"dscr={dossier.dscr:.2f} < 1.20")
+    if dossier.days_past_due > 90:
+        breaches.append(f"days_past_due={dossier.days_past_due} > 90")
+        notes.append("CMN-4966: Stage 3 provisioning trigger (>90 days past due).")
+
+    return {
+        "covenant_breaches": breaches,
+        "policy_notes": notes,
+        "trace_steps": [*state["trace_steps"], "check_covenants"],
+    }
+
+
+def _decide_routing(state: TriageState) -> dict[str, Any]:
+    breaches = state["covenant_breaches"]
+    missing = state["missing_docs"]
+    dpd = state["dossier"].days_past_due
+
+    decision: TriageDecision
+    if dpd > 90 or len(breaches) >= 2:
+        decision = "reject"
+    elif missing or breaches:
+        decision = "manual_review"
+    else:
+        decision = "approve_for_committee"
+
+    return {
+        "decision": decision,
+        "trace_steps": [*state["trace_steps"], "decide_routing"],
+    }
+
+
+def build_triage_graph() -> Any:
+    builder: StateGraph[TriageState] = StateGraph(TriageState)
+    builder.add_node("check_completeness", _check_completeness)
+    builder.add_node("check_covenants", _check_covenants)
+    builder.add_node("decide_routing", _decide_routing)
+
+    builder.add_edge(START, "check_completeness")
+    builder.add_edge("check_completeness", "check_covenants")
+    builder.add_edge("check_covenants", "decide_routing")
+    builder.add_edge("decide_routing", END)
+    return builder.compile()
+
+
+def run_triage(dossier: DossierInput) -> TriageResult:
+    graph = build_triage_graph()
+    final_state = graph.invoke(
+        {
+            "dossier": dossier,
+            "missing_docs": [],
+            "covenant_breaches": [],
+            "policy_notes": [],
+            "trace_steps": [],
+            "decision": "manual_review",
+        }
+    )
+    return TriageResult(
+        case_id=dossier.case_id,
+        decision=final_state["decision"],
+        missing_docs=final_state["missing_docs"],
+        covenant_breaches=final_state["covenant_breaches"],
+        policy_notes=final_state["policy_notes"],
+        trace_steps=final_state["trace_steps"],
+    )
