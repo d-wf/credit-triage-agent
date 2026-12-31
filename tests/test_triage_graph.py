@@ -19,7 +19,12 @@ def test_clean_dossier_approves_for_committee() -> None:
     assert result.decision == "approve_for_committee"
     assert result.missing_docs == []
     assert result.covenant_breaches == []
-    assert result.trace_steps == ["check_completeness", "check_covenants", "decide_routing"]
+    assert result.trace_steps == [
+        "check_completeness",
+        "check_covenants",
+        "lookup_tools",
+        "decide_routing",
+    ]
 
 
 def test_missing_documents_routes_to_manual_review() -> None:

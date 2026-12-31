@@ -2,6 +2,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from credit_triage.mcp_server.tools import TriageToolRegistry
 from credit_triage.models import (
     REQUIRED_DOCS,
     DossierInput,
@@ -16,6 +17,7 @@ class TriageState(TypedDict):
     covenant_breaches: list[str]
     policy_notes: list[str]
     trace_steps: list[str]
+    ledger_past_due: bool
     decision: TriageDecision
 
 
@@ -48,13 +50,38 @@ def _check_covenants(state: TriageState) -> dict[str, Any]:
     }
 
 
+def _make_lookup_node(registry: TriageToolRegistry) -> Any:
+    def _lookup_tools(state: TriageState) -> dict[str, Any]:
+        dossier = state["dossier"]
+        ledger = registry.ledger_check(dossier.tax_id)
+        notes = [*state["policy_notes"]]
+        breaches = [*state["covenant_breaches"]]
+
+        if ledger.past_due_flag:
+            breaches.append(f"ledger_past_due=True (rating={ledger.internal_rating})")
+
+        query_terms = ["CMN-4966", "leverage", "DSCR"] if breaches else ["SCR-3040"]
+        clauses = registry.policy_lookup(" ".join(query_terms), top_k=2)
+        for clause in clauses:
+            notes.append(f"[{clause.source_code}] {clause.snippet}")
+
+        return {
+            "covenant_breaches": breaches,
+            "policy_notes": notes,
+            "ledger_past_due": ledger.past_due_flag,
+            "trace_steps": [*state["trace_steps"], "lookup_tools"],
+        }
+
+    return _lookup_tools
+
+
 def _decide_routing(state: TriageState) -> dict[str, Any]:
     breaches = state["covenant_breaches"]
     missing = state["missing_docs"]
     dpd = state["dossier"].days_past_due
 
     decision: TriageDecision
-    if dpd > 90 or len(breaches) >= 2:
+    if dpd > 90 or state["ledger_past_due"] or len(breaches) >= 2:
         decision = "reject"
     elif missing or breaches:
         decision = "manual_review"
@@ -67,21 +94,27 @@ def _decide_routing(state: TriageState) -> dict[str, Any]:
     }
 
 
-def build_triage_graph() -> Any:
+def build_triage_graph(registry: TriageToolRegistry | None = None) -> Any:
+    tools = registry or TriageToolRegistry()
     builder: StateGraph[TriageState] = StateGraph(TriageState)
     builder.add_node("check_completeness", _check_completeness)
     builder.add_node("check_covenants", _check_covenants)
+    builder.add_node("lookup_tools", _make_lookup_node(tools))
     builder.add_node("decide_routing", _decide_routing)
 
     builder.add_edge(START, "check_completeness")
     builder.add_edge("check_completeness", "check_covenants")
-    builder.add_edge("check_covenants", "decide_routing")
+    builder.add_edge("check_covenants", "lookup_tools")
+    builder.add_edge("lookup_tools", "decide_routing")
     builder.add_edge("decide_routing", END)
     return builder.compile()
 
 
-def run_triage(dossier: DossierInput) -> TriageResult:
-    graph = build_triage_graph()
+def run_triage(
+    dossier: DossierInput,
+    registry: TriageToolRegistry | None = None,
+) -> TriageResult:
+    graph = build_triage_graph(registry=registry)
     final_state = graph.invoke(
         {
             "dossier": dossier,
@@ -89,6 +122,7 @@ def run_triage(dossier: DossierInput) -> TriageResult:
             "covenant_breaches": [],
             "policy_notes": [],
             "trace_steps": [],
+            "ledger_past_due": False,
             "decision": "manual_review",
         }
     )
