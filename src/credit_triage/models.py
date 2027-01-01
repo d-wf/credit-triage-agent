@@ -2,6 +2,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from credit_triage.telemetry import CaseTelemetry
+
 TriageDecision = Literal["approve_for_committee", "manual_review", "reject"]
 
 REQUIRED_DOCS = ("financial_statements", "tax_return", "collateral_schedule")
@@ -25,3 +27,4 @@ class TriageResult(BaseModel):
     covenant_breaches: list[str]
     policy_notes: list[str]
     trace_steps: list[str]
+    telemetry: CaseTelemetry | None = None
