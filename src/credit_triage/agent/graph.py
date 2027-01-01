@@ -1,3 +1,4 @@
+import time
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -8,6 +9,12 @@ from credit_triage.models import (
     DossierInput,
     TriageDecision,
     TriageResult,
+)
+from credit_triage.telemetry import (
+    CaseTelemetry,
+    SpanRecord,
+    TelemetrySink,
+    TokenCostEstimator,
 )
 
 
@@ -113,7 +120,9 @@ def build_triage_graph(registry: TriageToolRegistry | None = None) -> Any:
 def run_triage(
     dossier: DossierInput,
     registry: TriageToolRegistry | None = None,
+    telemetry_sink: TelemetrySink | None = None,
 ) -> TriageResult:
+    started = time.perf_counter()
     graph = build_triage_graph(registry=registry)
     final_state = graph.invoke(
         {
@@ -126,11 +135,45 @@ def run_triage(
             "decision": "manual_review",
         }
     )
+    total_ms = round((time.perf_counter() - started) * 1000, 3)
+
+    estimator = TokenCostEstimator()
+    step_names: list[str] = final_state["trace_steps"]
+    per_step_ms = round(total_ms / max(1, len(step_names)), 3)
+    dossier_tokens = estimator.estimate_tokens(dossier.model_dump_json())
+    notes_tokens = estimator.estimate_tokens(" ".join(final_state["policy_notes"]))
+
+    spans: list[SpanRecord] = []
+    for idx, step in enumerate(step_names):
+        in_tok = dossier_tokens if idx == 0 else max(8, dossier_tokens // 4)
+        out_tok = notes_tokens if step == "lookup_tools" else 16
+        spans.append(
+            SpanRecord(
+                name=step,
+                duration_ms=per_step_ms,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                estimated_cost_usd=estimator.estimate_cost(in_tok, out_tok),
+            )
+        )
+
+    telemetry = CaseTelemetry(
+        case_id=dossier.case_id,
+        total_duration_ms=total_ms,
+        total_input_tokens=sum(s.input_tokens for s in spans),
+        total_output_tokens=sum(s.output_tokens for s in spans),
+        total_cost_usd=round(sum(s.estimated_cost_usd for s in spans), 8),
+        spans=spans,
+    )
+    if telemetry_sink is not None:
+        telemetry_sink.emit(telemetry)
+
     return TriageResult(
         case_id=dossier.case_id,
         decision=final_state["decision"],
         missing_docs=final_state["missing_docs"],
         covenant_breaches=final_state["covenant_breaches"],
         policy_notes=final_state["policy_notes"],
-        trace_steps=final_state["trace_steps"],
+        trace_steps=step_names,
+        telemetry=telemetry,
     )
